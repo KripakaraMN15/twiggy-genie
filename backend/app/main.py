@@ -2,9 +2,15 @@
 from fastapi import FastAPI
 from sqlalchemy import text
 
+from app.api.auth import router as auth_router
+from app.api.evaluator import router as evaluator_router
+from app.api.users import router as users_router
 from app.database import engine
 
 app = FastAPI(title="Twiggy Genie API")
+app.include_router(auth_router)
+app.include_router(evaluator_router)
+app.include_router(users_router)
 
 
 @app.get("/")

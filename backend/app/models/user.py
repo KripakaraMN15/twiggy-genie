@@ -1,10 +1,13 @@
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Enum as SQLAlchemyEnum,
     ForeignKey,
     Index,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -50,6 +53,12 @@ class User(TimestampMixin, Base):
 
 class UserProfile(TimestampMixin, Base):
     __tablename__ = "user_profiles"
+    __table_args__ = (
+        CheckConstraint(
+            "budget IS NULL OR budget > 0",
+            name="ck_user_profiles_budget_positive",
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(
@@ -78,6 +87,8 @@ class UserProfile(TimestampMixin, Base):
         default=list,
         nullable=False,
     )
+    city: Mapped[str | None] = mapped_column(String(100))
+    budget: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
 
     user: Mapped[User] = relationship(back_populates="profile")
 
