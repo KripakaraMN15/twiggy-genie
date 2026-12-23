@@ -96,6 +96,13 @@ class UserProfile(TimestampMixin, Base):
 class Address(TimestampMixin, Base):
     __tablename__ = "addresses"
     __table_args__ = (
+        CheckConstraint(
+            "(latitude IS NULL AND longitude IS NULL) OR "
+            "(latitude IS NOT NULL AND longitude IS NOT NULL "
+            "AND latitude BETWEEN -90 AND 90 "
+            "AND longitude BETWEEN -180 AND 180)",
+            name="ck_addresses_coordinate_pair_range",
+        ),
         UniqueConstraint("id", "user_id", name="uq_addresses_id_user"),
         Index(
             "uq_addresses_user_default",
@@ -122,6 +129,8 @@ class Address(TimestampMixin, Base):
     postal_code: Mapped[str] = mapped_column(String(20), nullable=False)
     country: Mapped[str] = mapped_column(String(100), default="India", nullable=False)
     delivery_instructions: Mapped[str | None] = mapped_column(Text)
+    latitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
+    longitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     user: Mapped[User] = relationship(back_populates="addresses")

@@ -9,6 +9,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -37,6 +38,7 @@ class Dish(TimestampMixin, Base):
             "rating >= 0 AND rating <= 5",
             name="ck_dishes_rating_range",
         ),
+        UniqueConstraint("id", "restaurant_id", name="uq_dishes_id_restaurant"),
         Index("ix_dishes_restaurant_available", "restaurant_id", "is_available"),
     )
 

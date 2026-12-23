@@ -37,16 +37,25 @@ class OrderConfirmation(TimestampMixin, Base):
             name="fk_order_confirmations_order_owner",
             ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["address_id", "user_id"],
+            ["addresses.id", "addresses.user_id"],
+            name="fk_order_confirmations_address_owner",
+            ondelete="CASCADE",
+        ),
         Index(
             "ix_order_confirmations_unused_expiry",
             "expires_at",
             postgresql_where=text("used_at IS NULL"),
         ),
+        Index("ix_order_confirmations_address_id", "address_id"),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     cart_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     cart_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    address_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    preview_fingerprint: Mapped[str | None] = mapped_column(String(64))
     order_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         nullable=True,

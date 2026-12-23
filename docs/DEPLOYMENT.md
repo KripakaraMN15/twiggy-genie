@@ -42,6 +42,21 @@ access to the application server.
 If the service is not behind a trusted proxy, disable Uvicorn proxy-header
 handling with `--no-proxy-headers` so the limiter uses the direct peer address.
 
+## Delivery ETA
+
+Order previews calculate travel time from restaurant and delivery-address
+coordinates using the Haversine distance formula and an average travel speed
+configured by `DELIVERY_AVERAGE_SPEED_KMPH`. It defaults to `25` km/h when the
+variable is unset; set a positive finite value for the deployment. Preparation
+time is the maximum `prep_minutes` among the ordered dishes. Travel time is
+rounded up to whole minutes, and total ETA is preparation plus travel time.
+Previews fail if either endpoint is missing coordinates.
+
+Order status advances internally through `PLACED`, `ACCEPTED`, `PREPARING`,
+`OUT_FOR_DELIVERY`, and `DELIVERED`. Customers cannot set order status through
+the API. Cancellation is permitted only while an order is still `PLACED`.
+Preview confirmations are single-use and expire after five minutes.
+
 ## Redis limiter integration tests
 
 Redis integration tests are opt-in with

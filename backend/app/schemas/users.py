@@ -28,6 +28,19 @@ _AddressLabel = Annotated[
 ]
 
 
+def _validate_coordinate_pair(
+    supplied_fields: set[str],
+    latitude: Decimal | None,
+    longitude: Decimal | None,
+) -> None:
+    coordinate_fields = {"latitude", "longitude"}
+    supplied_coordinates = coordinate_fields & supplied_fields
+    if supplied_coordinates and supplied_coordinates != coordinate_fields:
+        raise ValueError("latitude and longitude must be supplied together.")
+    if (latitude is None) != (longitude is None):
+        raise ValueError("latitude and longitude must both be set or both be null.")
+
+
 class ProfilePatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -84,7 +97,32 @@ class AddressCreateRequest(BaseModel):
         str,
         StringConstraints(strip_whitespace=True, min_length=1, max_length=1000),
     ] | None = None
+    latitude: Decimal | None = Field(
+        default=None,
+        ge=-90,
+        le=90,
+        max_digits=9,
+        decimal_places=6,
+        allow_inf_nan=False,
+    )
+    longitude: Decimal | None = Field(
+        default=None,
+        ge=-180,
+        le=180,
+        max_digits=9,
+        decimal_places=6,
+        allow_inf_nan=False,
+    )
     is_default: bool = False
+
+    @model_validator(mode="after")
+    def validate_coordinates(self) -> "AddressCreateRequest":
+        _validate_coordinate_pair(
+            self.model_fields_set,
+            self.latitude,
+            self.longitude,
+        )
+        return self
 
     @field_validator("phone")
     @classmethod
@@ -117,6 +155,22 @@ class AddressPatchRequest(BaseModel):
         str,
         StringConstraints(strip_whitespace=True, min_length=1, max_length=1000),
     ] | None = None
+    latitude: Decimal | None = Field(
+        default=None,
+        ge=-90,
+        le=90,
+        max_digits=9,
+        decimal_places=6,
+        allow_inf_nan=False,
+    )
+    longitude: Decimal | None = Field(
+        default=None,
+        ge=-180,
+        le=180,
+        max_digits=9,
+        decimal_places=6,
+        allow_inf_nan=False,
+    )
     is_default: bool | None = None
 
     @model_validator(mode="after")
@@ -134,6 +188,11 @@ class AddressPatchRequest(BaseModel):
         for field_name in required_fields & self.model_fields_set:
             if getattr(self, field_name) is None:
                 raise ValueError(f"{field_name} cannot be null.")
+        _validate_coordinate_pair(
+            self.model_fields_set,
+            self.latitude,
+            self.longitude,
+        )
         return self
 
     @field_validator("phone")
@@ -156,6 +215,8 @@ class AddressRead(BaseModel):
     postal_code: str
     country: str
     delivery_instructions: str | None
+    latitude: Decimal | None
+    longitude: Decimal | None
     is_default: bool
 
 

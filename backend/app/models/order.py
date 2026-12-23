@@ -1,14 +1,19 @@
+from datetime import datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
+    DateTime,
     Enum as SQLAlchemyEnum,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
     Numeric,
+    SmallInteger,
     String,
+    Text,
     UniqueConstraint,
     Uuid,
     text,
@@ -24,6 +29,21 @@ class Order(TimestampMixin, Base):
     __tablename__ = "orders"
     __table_args__ = (
         CheckConstraint("total_amount >= 0", name="ck_orders_total_nonnegative"),
+        CheckConstraint(
+            "eta_minutes IS NULL OR eta_minutes >= 0",
+            name="ck_orders_eta_minutes_nonnegative",
+        ),
+        CheckConstraint(
+            "(delivery_latitude IS NULL AND delivery_longitude IS NULL) OR "
+            "(delivery_latitude IS NOT NULL AND delivery_longitude IS NOT NULL "
+            "AND delivery_latitude BETWEEN -90 AND 90 "
+            "AND delivery_longitude BETWEEN -180 AND 180)",
+            name="ck_orders_delivery_coordinate_pair_range",
+        ),
+        CheckConstraint(
+            "restaurant_price_band BETWEEN 1 AND 4",
+            name="ck_orders_restaurant_price_band_range",
+        ),
         ForeignKeyConstraint(
             ["address_id", "user_id"],
             ["addresses.id", "addresses.user_id"],
@@ -67,6 +87,42 @@ class Order(TimestampMixin, Base):
         nullable=False,
     )
     notes: Mapped[str | None] = mapped_column(String(1000))
+    eta_minutes: Mapped[int | None] = mapped_column()
+    restaurant_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    restaurant_description: Mapped[str | None] = mapped_column(Text)
+    restaurant_cuisine: Mapped[str | None] = mapped_column(String(100))
+    restaurant_address: Mapped[str | None] = mapped_column(String(255))
+    restaurant_city: Mapped[str | None] = mapped_column(String(100))
+    restaurant_latitude: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
+    restaurant_longitude: Mapped[Decimal] = mapped_column(
+        Numeric(9, 6),
+        nullable=False,
+    )
+    restaurant_rating: Mapped[Decimal | None] = mapped_column(Numeric(3, 2))
+    restaurant_open_hours: Mapped[str] = mapped_column(String(32), nullable=False)
+    restaurant_is_open: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    restaurant_price_band: Mapped[int] = mapped_column(
+        SmallInteger,
+        nullable=False,
+    )
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    preparing_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    out_for_delivery_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivery_recipient_name: Mapped[str | None] = mapped_column(String(200))
+    delivery_phone: Mapped[str | None] = mapped_column(String(32))
+    delivery_address_line_1: Mapped[str | None] = mapped_column(String(255))
+    delivery_address_line_2: Mapped[str | None] = mapped_column(String(255))
+    delivery_city: Mapped[str | None] = mapped_column(String(100))
+    delivery_state: Mapped[str | None] = mapped_column(String(100))
+    delivery_postal_code: Mapped[str | None] = mapped_column(String(20))
+    delivery_country: Mapped[str | None] = mapped_column(String(100))
+    delivery_instructions: Mapped[str | None] = mapped_column(String(1000))
+    delivery_latitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
+    delivery_longitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
 
     user: Mapped["User"] = relationship(back_populates="orders")
     restaurant: Mapped["Restaurant"] = relationship()

@@ -457,6 +457,88 @@ def test_address_label_over_model_max_length_returns_422_without_database_write(
     assert session.scalar_statements == []
 
 
+@pytest.mark.parametrize(
+    ("latitude", "longitude"),
+    [
+        (-90, -180),
+        (90, 180),
+        (12.971599, 77.594566),
+    ],
+)
+def test_address_create_accepts_paired_valid_coordinates(
+    api_client,
+    latitude,
+    longitude,
+):
+    client, _, user = api_client
+
+    response = client.post(
+        "/api/users/me/addresses",
+        json={**_ADDRESS, "latitude": latitude, "longitude": longitude},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["latitude"] == str(Decimal(str(latitude)))
+    assert response.json()["longitude"] == str(Decimal(str(longitude)))
+
+
+@pytest.mark.parametrize(
+    "coordinates",
+    [
+        {"latitude": 12.9},
+        {"longitude": 77.6},
+        {"latitude": None},
+        {"longitude": None},
+        {"latitude": 90.000001, "longitude": 0},
+        {"latitude": 0, "longitude": 180.000001},
+        {"latitude": 12.1234567, "longitude": 77},
+    ],
+)
+def test_address_create_rejects_unpaired_or_out_of_range_coordinates(
+    api_client,
+    coordinates,
+):
+    client, session, _ = api_client
+
+    response = client.post(
+        "/api/users/me/addresses",
+        json={**_ADDRESS, **coordinates},
+    )
+
+    assert response.status_code == 422
+    assert session.added == []
+    assert session.flush_count == 0
+
+
+def test_address_patch_requires_paired_coordinates_and_allows_clearing_pair(
+    api_client,
+):
+    client, session, user = api_client
+    address = Address(
+        id=uuid4(),
+        user_id=user.id,
+        is_default=False,
+        latitude=Decimal("12.900000"),
+        longitude=Decimal("77.600000"),
+        **_ADDRESS,
+    )
+    session.scalar_values.extend([user.id, address, user.id, address])
+
+    partial = client.patch(
+        f"/api/users/me/addresses/{address.id}",
+        json={"latitude": None},
+    )
+    cleared = client.patch(
+        f"/api/users/me/addresses/{address.id}",
+        json={"latitude": None, "longitude": None},
+    )
+
+    assert partial.status_code == 422
+    assert cleared.status_code == 200
+    assert cleared.json()["latitude"] is None
+    assert cleared.json()["longitude"] is None
+
+
 def test_address_patch_demotes_existing_default_before_setting_new_default(api_client):
     client, session, user = api_client
     old_default = Address(

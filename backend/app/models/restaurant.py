@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from sqlalchemy import Boolean, CheckConstraint, Numeric, SmallInteger, String, Text
+from sqlalchemy import Boolean, CheckConstraint, Index, Numeric, SmallInteger, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -17,6 +17,23 @@ class Restaurant(TimestampMixin, Base):
         CheckConstraint(
             "price_band BETWEEN 1 AND 4",
             name="ck_restaurants_price_band_range",
+        ),
+        Index(
+            "ix_restaurants_open_city_cuisine_rating",
+            "city",
+            "cuisine",
+            "rating",
+            postgresql_where=text("is_active AND is_open"),
+        ),
+        Index(
+            "ix_restaurants_open_cuisine",
+            "cuisine",
+            postgresql_where=text("is_active AND is_open"),
+        ),
+        Index(
+            "ix_restaurants_open_rating",
+            "rating",
+            postgresql_where=text("is_active AND is_open"),
         ),
     )
 

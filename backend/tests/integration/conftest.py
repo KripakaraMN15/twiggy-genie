@@ -124,7 +124,7 @@ def evaluator_integration_client(
     from app import main as main_module
     from app.database import get_db
     from app.main import app
-    from app.models import User, UserProfile
+    from app.models import Order, User, UserProfile
     from app.security.rate_limits import get_login_rate_limiter
     from fastapi.testclient import TestClient
 
@@ -180,6 +180,7 @@ def evaluator_integration_client(
             ids_to_clean = tuple(created_user_ids)
         if ids_to_clean:
             with test_database.session_factory.begin() as session:
+                session.execute(delete(Order).where(Order.user_id.in_(ids_to_clean)))
                 session.execute(
                     delete(UserProfile).where(UserProfile.user_id.in_(ids_to_clean))
                 )
