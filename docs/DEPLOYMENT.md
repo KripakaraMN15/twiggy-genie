@@ -52,6 +52,36 @@ time is the maximum `prep_minutes` among the ordered dishes. Travel time is
 rounded up to whole minutes, and total ETA is preparation plus travel time.
 Previews fail if either endpoint is missing coordinates.
 
+## Remote MCP server
+
+The remote MCP server runs as a separate process from FastAPI and uses
+Streamable HTTP at `/mcp`. Configure `MCP_HOST`, `MCP_PORT`, `MCP_PUBLIC_URL`,
+`MCP_ALLOWED_HOSTS`, and `MCP_ALLOWED_ORIGINS` in the deployment environment.
+Keep the host and origin lists explicit; do not use wildcard host/origin
+allowlists. Exact origins in `MCP_ALLOWED_ORIGINS` receive browser CORS support
+for the MCP methods and protocol headers; preflight `OPTIONS` requests do not
+require a bearer token, but every MCP request still does. Cookie credentials are
+not enabled. The defaults in `backend/.env.example` are for local development.
+
+From the `backend` directory, start the MCP process with:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.mcp.server
+```
+
+With the example configuration, the endpoint is
+`http://127.0.0.1:8001/mcp`. Clients must send
+`Authorization: Bearer <Twiggy Genie JWT>` on every MCP request. The server
+validates the existing HS256 JWT and checks that its user is active. It does
+not implement OAuth or publish fabricated OAuth metadata; use the normal
+Twiggy Genie login flow to obtain a token. The signing key remains the existing
+`JWT_SECRET` and must be shared securely with the API process.
+
+The MCP process creates its own SQLAlchemy engine and connection pool from
+`DATABASE_URL`, so include its pool in the database connection budget. When
+running behind a TLS-terminating proxy, trust forwarded headers only from the
+proxy's explicitly configured addresses; never trust arbitrary peers.
+
 Order status advances internally through `PLACED`, `ACCEPTED`, `PREPARING`,
 `OUT_FOR_DELIVERY`, and `DELIVERED`. Customers cannot set order status through
 the API. Cancellation is permitted only while an order is still `PLACED`.

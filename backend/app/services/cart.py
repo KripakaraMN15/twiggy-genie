@@ -1,9 +1,12 @@
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models import Cart, CartItem, Dish, Restaurant, User
+from app.schemas.cart import CartItemRead, CartResponse
+from app.schemas.catalog import RestaurantRead
 
 MAX_CART_ITEM_QUANTITY = 99
 
@@ -71,6 +74,51 @@ def get_user_cart(session: Session, *, user_id: UUID) -> Cart | None:
             joinedload(Cart.restaurant),
             selectinload(Cart.items).selectinload(CartItem.dish),
         )
+    )
+
+
+def serialize_cart(cart: Cart | None) -> CartResponse:
+    if cart is None:
+        return CartResponse(
+            cart_id=None,
+            restaurant=None,
+            items=[],
+            subtotal=Decimal("0.00"),
+            item_count=0,
+        )
+
+    if cart.restaurant_id is not None and cart.restaurant is None:
+        raise RuntimeError("Cart restaurant could not be loaded.")
+
+    items: list[CartItemRead] = []
+    for item in sorted(cart.items, key=lambda row: (row.dish.name, row.dish_id)):
+        if item.dish is None:
+            raise RuntimeError("Cart dish could not be loaded.")
+        line_total = item.dish.price * item.quantity
+        items.append(
+            CartItemRead(
+                item_id=item.id,
+                dish_id=item.dish_id,
+                dish_name=item.dish.name,
+                quantity=item.quantity,
+                unit_price=item.dish.price,
+                line_total=line_total,
+            )
+        )
+
+    return CartResponse(
+        cart_id=cart.id,
+        restaurant=(
+            RestaurantRead.model_validate(cart.restaurant)
+            if cart.restaurant is not None
+            else None
+        ),
+        items=items,
+        subtotal=sum(
+            (item.line_total for item in items),
+            start=Decimal("0.00"),
+        ),
+        item_count=sum(item.quantity for item in items),
     )
 
 

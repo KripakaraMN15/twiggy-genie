@@ -8,11 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from app.models.enums import OrderStatus
 from app.schemas.catalog import RestaurantRead
 
-_Notes = Annotated[
+OrderNotes = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, max_length=1000),
 ]
-_ConfirmationToken = Annotated[
+OrderConfirmationToken = Annotated[
     str,
     StringConstraints(
         strip_whitespace=True,
@@ -27,11 +27,11 @@ class OrderPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     address_id: UUID
-    notes: _Notes | None = None
+    notes: OrderNotes | None = None
 
 
 class PlaceOrderRequest(OrderPreviewRequest):
-    confirmation_token: _ConfirmationToken
+    confirmation_token: OrderConfirmationToken
 
 
 class OrderDeliveryAddressRead(BaseModel):
