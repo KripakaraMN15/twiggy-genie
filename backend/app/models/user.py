@@ -49,6 +49,16 @@ class User(TimestampMixin, Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    conversations: Mapped[list["Conversation"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    conversation_order_approvals: Mapped[list["ConversationOrderApproval"]] = (
+        relationship(
+            back_populates="user",
+            cascade="all, delete-orphan",
+        )
+    )
 
 
 class UserProfile(TimestampMixin, Base):
