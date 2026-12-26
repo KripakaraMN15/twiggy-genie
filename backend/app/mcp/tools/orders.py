@@ -19,12 +19,14 @@ from app.schemas.orders import OrderConfirmationToken, OrderNotes
 from app.services.order_queries import get_user_order_read, preview_to_read
 from app.services.orders import (
     EmptyCartError,
+    HighValueConfirmationRequiredError,
     InvalidDeliveryAddressError,
     InvalidOrderConfirmationError,
     InvalidOrderTransitionError,
     MissingDeliveryCoordinatesError,
     MixedRestaurantCartError,
     OrderAddressNotFoundError,
+    OrderGuardrailPolicyError,
     OrderDishUnavailableError,
     OrderNotFoundError,
     OrderOwnerNotFoundError,
@@ -236,6 +238,10 @@ def _order_error_message(error: OrderServiceError) -> str:
         return "Delivery address not found."
     if isinstance(error, OrderOwnerNotFoundError):
         return "Order not found."
+    if isinstance(error, OrderGuardrailPolicyError):
+        return str(error)
+    if isinstance(error, HighValueConfirmationRequiredError):
+        return str(error)
     if isinstance(error, InvalidOrderConfirmationError):
         return "Order confirmation is invalid, expired, or already used."
     if isinstance(error, StaleOrderPreviewError):

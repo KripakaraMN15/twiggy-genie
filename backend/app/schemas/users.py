@@ -12,7 +12,13 @@ from pydantic import (
 )
 
 from app.models.enums import DietType
-from app.schemas.common import _Name, _Tag, _deduplicate_tags, _normalize_phone
+from app.schemas.common import (
+    _Name,
+    _Tag,
+    _deduplicate_tags,
+    _normalize_allergen_tags,
+    _normalize_phone,
+)
 
 _AddressLine = Annotated[
     str,
@@ -66,10 +72,15 @@ class ProfilePatchRequest(BaseModel):
                 raise ValueError(f"{field_name} cannot be null.")
         return self
 
-    @field_validator("dietary_preferences", "allergens")
+    @field_validator("dietary_preferences")
     @classmethod
     def deduplicate_tags(cls, values: list[str] | None) -> list[str] | None:
         return None if values is None else _deduplicate_tags(values)
+
+    @field_validator("allergens")
+    @classmethod
+    def normalize_allergens(cls, values: list[str] | None) -> list[str] | None:
+        return None if values is None else _normalize_allergen_tags(values)
 
 
 class AddressCreateRequest(BaseModel):

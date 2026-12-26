@@ -19,11 +19,13 @@ from app.schemas.orders import (
 from app.security.dependencies import get_current_user
 from app.services.orders import (
     EmptyCartError,
+    HighValueConfirmationRequiredError,
     InvalidDeliveryAddressError,
     InvalidOrderConfirmationError,
     MissingDeliveryCoordinatesError,
     MixedRestaurantCartError,
     OrderAddressNotFoundError,
+    OrderGuardrailPolicyError,
     OrderDishUnavailableError,
     OrderNotFoundError,
     OrderOwnerNotFoundError,
@@ -72,6 +74,16 @@ def _order_http_error(error: OrderServiceError) -> HTTPException:
     if isinstance(error, InvalidDeliveryAddressError):
         return HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(error),
+        )
+    if isinstance(error, OrderGuardrailPolicyError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        )
+    if isinstance(error, HighValueConfirmationRequiredError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
             detail=str(error),
         )
     if isinstance(error, InvalidOrderConfirmationError):

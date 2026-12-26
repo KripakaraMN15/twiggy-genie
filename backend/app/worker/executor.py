@@ -12,6 +12,11 @@ from sqlalchemy.orm import Session
 from app.models.enums import ToolCallStatus, ToolSideEffectClass
 from app.services.conversation_notifications import publish_notifications
 from app.services.conversations import pop_committed_event_notifications
+from app.services.order_approvals import (
+    ApprovalPreviewInvalidError,
+    PendingApprovalRequest,
+    build_pending_approval_request,
+)
 from app.worker.config import WorkerConfig
 from app.worker.interfaces import (
     AmbiguousToolOutcomeError,
@@ -46,16 +51,25 @@ from app.worker.service import (
 
 _MAX_COMPLETION_COMMIT_ATTEMPTS = 2
 
+# Deterministic terminal response used when a high-value preview created a
+# pending approval. The turn must stop before the model can call place_order.
+HIGH_VALUE_CONFIRMATION_MESSAGE = (
+    "This order total is above ₹2,000 and needs your confirmation in the app "
+    "before it can be placed. Please confirm it, then let me know to continue."
+)
+
 
 @dataclass(frozen=True)
 class _ToolStep:
     """Outcome of one ledger-fenced tool call inside a turn.
 
     ``result`` carries the durable record to feed back to the model (or to the
-    single-round finalizer); ``turn_failed`` and ``aborted`` end the turn.
+    single-round finalizer); ``turn_failed`` and ``aborted`` end the turn, and
+    ``confirmation_required`` stops the turn because the user must confirm a
+    high-value order before any further tool can be executed.
     """
 
-    kind: Literal["result", "turn_failed", "aborted"]
+    kind: Literal["result", "turn_failed", "aborted", "confirmation_required"]
     record: ToolExecutionRecord | None = None
 
 
@@ -391,6 +405,16 @@ class TurnExecutionService:
         finally:
             session.close()
 
+    @staticmethod
+    def _pending_approval_request(
+        tool_name: str,
+        result_payload: dict[str, Any] | None,
+    ) -> PendingApprovalRequest | None:
+        """Return the high-value approval request for a successful preview."""
+        if tool_name != "preview_order" or result_payload is None:
+            return None
+        return build_pending_approval_request(result_payload)
+
 
     def _dispatch_tool_call(
         self,
@@ -411,14 +435,20 @@ class TurnExecutionService:
         decision = self._begin_tool_call(claimed, tool_plan)
         call_id = tool_plan.call_id or str(decision.tool_call_id)
         if not decision.should_dispatch:
-            return _ToolStep(
-                kind="result",
-                record=_history_record(
-                    call_id=call_id,
-                    tool_plan=tool_plan,
-                    result_payload=decision.cached_result or {},
-                ),
+            cached_payload = decision.cached_result or {}
+            record = _history_record(
+                call_id=call_id,
+                tool_plan=tool_plan,
+                result_payload=cached_payload,
             )
+            # A recovered worker replays the successful preview from the
+            # ledger; a high-value preview must still stop the turn.
+            if self._pending_approval_request(tool_plan.tool_name, cached_payload):
+                return _ToolStep(
+                    kind="confirmation_required",
+                    record=record,
+                )
+            return _ToolStep(kind="result", record=record)
 
         side_effect = tool_plan.resolved_side_effect_class
         heartbeat = _LeaseHeartbeat(
@@ -487,6 +517,40 @@ class TurnExecutionService:
                 )
             return _ToolStep(kind="aborted")
 
+        try:
+            pending_approval = self._pending_approval_request(
+                tool_plan.tool_name,
+                result.result_payload,
+            )
+        except ApprovalPreviewInvalidError as error:
+            # The preview tool reported success but its result cannot authorize
+            # a high-value flow; record it as a definitive failure.
+            self._record_tool_failure(
+                claimed,
+                tool_call_id=decision.tool_call_id,
+                status=ToolCallStatus.FAILED,
+                summary=str(error),
+                error_code=error.code,
+            )
+            if not recover_from_tool_errors:
+                self._safe_fail(
+                    claimed,
+                    code=error.code,
+                    detail=str(error),
+                    retryable=False,
+                )
+                return _ToolStep(kind="turn_failed")
+            return _ToolStep(
+                kind="result",
+                record=_history_record(
+                    call_id=call_id,
+                    tool_plan=tool_plan,
+                    result_payload={"error": error.code, "message": str(error)},
+                    is_error=True,
+                    error_code=error.code,
+                ),
+            )
+
         session = self._session_factory()
         try:
             record_tool_result(
@@ -499,6 +563,7 @@ class TurnExecutionService:
                 summary=result.summary,
                 result_payload=result.result_payload,
                 cart_update=result.cart_update,
+                pending_approval=pending_approval,
             )
             session.commit()
             publish_notifications(pop_committed_event_notifications(session))
@@ -518,14 +583,16 @@ class TurnExecutionService:
         finally:
             session.close()
 
-        return _ToolStep(
-            kind="result",
-            record=_history_record(
-                call_id=call_id,
-                tool_plan=tool_plan,
-                result_payload=result.result_payload,
-            ),
+        record = _history_record(
+            call_id=call_id,
+            tool_plan=tool_plan,
+            result_payload=result.result_payload,
         )
+        if pending_approval is not None:
+            # The tool result, PENDING approval and CONFIRMATION_REQUIRED event
+            # committed together; the turn must now stop before place_order.
+            return _ToolStep(kind="confirmation_required", record=record)
+        return _ToolStep(kind="result", record=record)
 
     def _run_iterative_loop(
         self,
@@ -567,6 +634,16 @@ class TurnExecutionService:
                     tool_plan,
                     recover_from_tool_errors=True,
                 )
+                if step.kind == "confirmation_required":
+                    # Stop the turn deterministically: the model must not be
+                    # allowed to continue to place_order automatically.
+                    self._commit_completion(
+                        claimed,
+                        assistant_text=HIGH_VALUE_CONFIRMATION_MESSAGE,
+                        deltas=(HIGH_VALUE_CONFIRMATION_MESSAGE,),
+                        provider_response_id=plan.provider_response_id,
+                    )
+                    return
                 if step.kind != "result":
                     return
                 if step.record is not None:
@@ -599,6 +676,15 @@ class TurnExecutionService:
                 tool_plan,
                 recover_from_tool_errors=False,
             )
+            if step.kind == "confirmation_required":
+                # Legacy single-round providers stop before place_order too.
+                self._commit_completion(
+                    claimed,
+                    assistant_text=HIGH_VALUE_CONFIRMATION_MESSAGE,
+                    deltas=(HIGH_VALUE_CONFIRMATION_MESSAGE,),
+                    provider_response_id=plan.provider_response_id,
+                )
+                return
             if step.kind != "result":
                 return
             if step.record is not None:

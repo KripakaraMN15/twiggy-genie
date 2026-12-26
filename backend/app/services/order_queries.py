@@ -14,6 +14,7 @@ from app.schemas.orders import (
     OrderRead,
 )
 from app.services.orders import OrderNotFoundError, OrderPreview
+from app.services.guardrails import requires_high_value_confirmation
 
 
 def order_to_read(order: Order) -> OrderRead:
@@ -86,6 +87,9 @@ def preview_to_read(preview: OrderPreview) -> OrderPreviewResponse:
         ],
         subtotal=quote.subtotal,
         total=quote.subtotal,
+        requires_high_value_confirmation=requires_high_value_confirmation(
+            quote.subtotal
+        ),
         preparation_minutes=quote.eta.preparation_minutes,
         travel_minutes=quote.eta.travel_minutes,
         eta_minutes=quote.eta.total_minutes,

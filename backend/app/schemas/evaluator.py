@@ -4,6 +4,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from app.models.enums import DietType
+from app.schemas.common import _normalize_allergen_tags
 
 _ALLERGEN = Annotated[
     str,
@@ -38,14 +39,7 @@ class EvaluatorTokenRequest(BaseModel):
     @field_validator("allergens")
     @classmethod
     def remove_duplicate_allergens(cls, values: list[str]) -> list[str]:
-        seen: set[str] = set()
-        unique: list[str] = []
-        for value in values:
-            key = value.casefold()
-            if key not in seen:
-                seen.add(key)
-                unique.append(value)
-        return unique
+        return _normalize_allergen_tags(values)
 
 
 class EvaluatorTokenResponse(BaseModel):

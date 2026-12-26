@@ -15,6 +15,7 @@ from app.schemas.common import (
     _Name,
     _Tag,
     _deduplicate_tags,
+    _normalize_allergen_tags,
     _normalize_phone,
 )
 
@@ -54,10 +55,15 @@ class SignupRequest(_EmailRequest):
             return None
         return _normalize_phone(value)
 
-    @field_validator("dietary_preferences", "allergens")
+    @field_validator("dietary_preferences")
     @classmethod
     def deduplicate_tags(cls, values: list[str]) -> list[str]:
         return _deduplicate_tags(values)
+
+    @field_validator("allergens")
+    @classmethod
+    def normalize_allergens(cls, values: list[str]) -> list[str]:
+        return _normalize_allergen_tags(values)
 
 
 class LoginRequest(_EmailRequest):

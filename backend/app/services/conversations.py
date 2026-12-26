@@ -184,6 +184,7 @@ def _payload_event_type(payload: ConversationEventPayload) -> ConversationEventT
         "tool_result": ConversationEventType.TOOL_RESULT,
         "cart_updated": ConversationEventType.CART_UPDATED,
         "confirmation_required": ConversationEventType.CONFIRMATION_REQUIRED,
+        "approval_confirmed": ConversationEventType.CONFIRMATION_REQUIRED,
         "error": ConversationEventType.ERROR,
         "completed": ConversationEventType.COMPLETED,
     }

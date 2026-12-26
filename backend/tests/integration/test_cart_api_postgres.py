@@ -18,7 +18,12 @@ def _new_dish_id() -> str:
     return f"T{uuid4().hex[:4].upper()}"
 
 
-def _signup(client) -> tuple[UUID, dict[str, str]]:
+def _signup(
+    client,
+    *,
+    diet_type: str = "veg",
+    allergens: list[str] | None = None,
+) -> tuple[UUID, dict[str, str]]:
     email = f"m1+cart-{uuid4().hex}@example.com"
     response = client.post(
         "/api/auth/signup",
@@ -27,9 +32,9 @@ def _signup(client) -> tuple[UUID, dict[str, str]]:
             "password": _PASSWORD,
             "first_name": "Cart",
             "last_name": "Tester",
-            "diet_type": "veg",
+            "diet_type": diet_type,
             "dietary_preferences": [],
-            "allergens": [],
+            "allergens": allergens or [],
         },
     )
     assert response.status_code == 201
@@ -43,10 +48,20 @@ def _signup(client) -> tuple[UUID, dict[str, str]]:
     }
 
 
-def _create_context(client, database, *, two_restaurants: bool = False) -> dict:
+def _create_context(
+    client,
+    database,
+    *,
+    two_restaurants: bool = False,
+    diet_type: str = "veg",
+    allergens: list[str] | None = None,
+    dish_veg_type: str = "veg",
+    dish_jain_friendly: bool = True,
+    dish_allergens: list[str] | None = None,
+) -> dict:
     from app.models import Dish, Restaurant
 
-    user_id, headers = _signup(client)
+    user_id, headers = _signup(client, diet_type=diet_type, allergens=allergens)
     restaurant_ids = [_new_restaurant_id()]
     if two_restaurants:
         restaurant_ids.append(_new_restaurant_id())
@@ -79,13 +94,13 @@ def _create_context(client, database, *, two_restaurants: bool = False) -> dict:
                     description="Cart API integration test dish",
                     category="Main",
                     price=Decimal("12.35") if index == 0 else Decimal("3.50"),
-                    veg_type="veg",
-                    jain_friendly=True,
+                    veg_type=dish_veg_type,
+                    jain_friendly=dish_jain_friendly,
                     spice_level=1,
-                    allergens=[],
+                    allergens=list(dish_allergens or []),
                     prep_minutes=10,
                     rating=Decimal("4.50"),
-                    is_vegetarian=True,
+                    is_vegetarian=dish_veg_type == "veg",
                     is_available=True,
                 )
             )
@@ -331,6 +346,120 @@ def test_cart_user_isolation_and_foreign_item_access(
         _cleanup(database, context=owner)
 
 
+@pytest.mark.parametrize(
+    ("diet_type", "veg_type", "jain_friendly", "expected_status"),
+    [
+        ("veg", "veg", False, 201),
+        ("veg", "veg", True, 201),
+        ("veg", "egg", False, 409),
+        ("veg", "nonveg", False, 409),
+        ("jain", "veg", True, 201),
+        ("jain", "veg", False, 409),
+        ("jain", "nonveg", False, 409),
+        ("eggetarian", "egg", False, 201),
+        ("eggetarian", "nonveg", False, 409),
+        ("nonveg", "nonveg", False, 201),
+    ],
+)
+def test_cart_add_enforces_user_dietary_profile(
+    evaluator_integration_client,
+    postgres_test_database,
+    diet_type,
+    veg_type,
+    jain_friendly,
+    expected_status,
+):
+    from app.models import Cart, CartItem
+
+    client, database = evaluator_integration_client
+    context = _create_context(
+        client,
+        database,
+        diet_type=diet_type,
+        dish_veg_type=veg_type,
+        dish_jain_friendly=jain_friendly,
+    )
+    try:
+        added = _add(client, context, context["dish_ids"][0])
+        assert added.status_code == expected_status
+        if expected_status == 409:
+            assert "dietary" in added.json()["detail"].lower()
+
+        cart_body = client.get("/api/cart", headers=context["headers"]).json()
+        with database.session_factory() as session:
+            cart = session.scalar(
+                select(Cart).where(Cart.user_id == context["user_id"])
+            )
+            item_ids = []
+            if cart is not None:
+                item_ids = session.scalars(
+                    select(CartItem.id).where(CartItem.cart_id == cart.id)
+                ).all()
+        if expected_status == 409:
+            # No unsafe cart item is ever created.
+            assert cart_body["item_count"] == 0
+            assert item_ids == []
+        else:
+            assert cart_body["item_count"] == 1
+            assert len(item_ids) == 1
+    finally:
+        _cleanup(database, context=context)
+
+
+def test_cart_revalidates_dietary_policy_after_profile_change(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    client, database = evaluator_integration_client
+    # A vegetarian user and a vegetarian dish that is not Jain-friendly.
+    context = _create_context(client, database, dish_jain_friendly=False)
+    try:
+        added = _add(client, context, context["dish_ids"][0], quantity=2)
+        assert added.status_code == 201
+        item_id = added.json()["items"][0]["item_id"]
+
+        patched = client.patch(
+            "/api/users/me/profile",
+            headers=context["headers"],
+            json={"diet_type": "jain"},
+        )
+        assert patched.status_code == 200
+
+        # Adding more of the same dish and changing its quantity are rejected.
+        assert (
+            _add(client, context, context["dish_ids"][0], quantity=1).status_code
+            == 409
+        )
+        updated = client.patch(
+            f"/api/cart/items/{item_id}",
+            headers=context["headers"],
+            json={"quantity": 3},
+        )
+        assert updated.status_code == 409
+        assert "dietary" in updated.json()["detail"].lower()
+
+        # The existing cart item is preserved; removal stays available.
+        cart_body = client.get("/api/cart", headers=context["headers"]).json()
+        assert cart_body["item_count"] == 2
+        removed = client.delete(
+            f"/api/cart/items/{item_id}", headers=context["headers"]
+        )
+        assert removed.status_code == 200
+        assert removed.json()["item_count"] == 0
+
+        # Switching back re-allows the dish.
+        restored = client.patch(
+            "/api/users/me/profile",
+            headers=context["headers"],
+            json={"diet_type": "veg"},
+        )
+        assert restored.status_code == 200
+        assert _add(client, context, context["dish_ids"][0], quantity=1).status_code == 201
+    finally:
+        _cleanup(database, context=context)
+
+
+
 def test_failed_add_rolls_back_new_cart(
     evaluator_integration_client,
     postgres_test_database,
@@ -380,5 +509,167 @@ def test_concurrent_adds_from_different_restaurants_are_serialized(
             ).all()
         assert len(items) == 1
         assert items[0].restaurant_id == cart.restaurant_id
+    finally:
+        _cleanup(database, context=context)
+
+
+@pytest.mark.parametrize(
+    ("profile_allergens", "dish_allergens", "expected_status", "detail_keyword"),
+    [
+        # Known allergen conflict.
+        (["peanut"], ["peanut"], 409, "allergen"),
+        # Alias declared at signup is canonicalized and still enforced.
+        (["Peanuts"], ["peanut"], 409, "allergen"),
+        (["tree nuts"], ["tree_nut"], 409, "allergen"),
+        # Unverifiable metadata fails closed for users with allergens.
+        (["peanut"], [], 409, "verify"),
+        # No conflict and no declared allergens keep existing behaviour.
+        (["dairy"], ["gluten", "soy"], 201, None),
+        ([], ["peanut"], 201, None),
+        ([], [], 201, None),
+    ],
+)
+def test_cart_add_enforces_user_allergen_profile(
+    evaluator_integration_client,
+    postgres_test_database,
+    profile_allergens,
+    dish_allergens,
+    expected_status,
+    detail_keyword,
+):
+    from app.models import Cart, CartItem
+
+    client, database = evaluator_integration_client
+    context = _create_context(
+        client,
+        database,
+        allergens=profile_allergens,
+        dish_allergens=dish_allergens,
+    )
+    try:
+        added = _add(client, context, context["dish_ids"][0])
+        assert added.status_code == expected_status
+        if detail_keyword is not None:
+            assert detail_keyword in added.json()["detail"].lower()
+
+        cart_body = client.get("/api/cart", headers=context["headers"]).json()
+        with database.session_factory() as session:
+            cart = session.scalar(
+                select(Cart).where(Cart.user_id == context["user_id"])
+            )
+            item_ids = []
+            if cart is not None:
+                item_ids = session.scalars(
+                    select(CartItem.id).where(CartItem.cart_id == cart.id)
+                ).all()
+        if expected_status == 409:
+            # No unsafe cart item is ever created.
+            assert cart_body["item_count"] == 0
+            assert item_ids == []
+        else:
+            assert cart_body["item_count"] == 1
+            assert len(item_ids) == 1
+    finally:
+        _cleanup(database, context=context)
+
+
+def test_cart_add_rejects_alias_and_legacy_raw_profile_allergens(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import Cart, UserProfile
+
+    client, database = evaluator_integration_client
+    context = _create_context(
+        client,
+        database,
+        dish_allergens=["peanut"],
+    )
+    try:
+        # A profile PATCH using an alias is canonicalized at persistence time
+        # and immediately enforced.
+        patched = client.patch(
+            "/api/users/me/profile",
+            headers=context["headers"],
+            json={"allergens": ["Peanuts"]},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["allergens"] == ["peanut"]
+        assert (
+            _add(client, context, context["dish_ids"][0]).status_code == 409
+        )
+
+        # Legacy rows that were stored before canonicalization (raw alias
+        # spellings) are still rejected: the guardrail normalizes at compare
+        # time, not only at persistence time.
+        with database.session_factory.begin() as session:
+            profile = session.scalar(
+                select(UserProfile).where(
+                    UserProfile.user_id == context["user_id"]
+                )
+            )
+            profile.allergens = ["Peanuts"]
+        assert (
+            _add(client, context, context["dish_ids"][0]).status_code == 409
+        )
+
+        with database.session_factory() as session:
+            assert (
+                session.scalar(
+                    select(Cart).where(Cart.user_id == context["user_id"])
+                )
+                is None
+            )
+    finally:
+        _cleanup(database, context=context)
+
+
+def test_cart_allergen_profile_change_blocks_add_and_quantity_updates(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import CartItem
+
+    client, database = evaluator_integration_client
+    # The dish contains peanut, but the user has not declared any allergen yet.
+    context = _create_context(client, database, dish_allergens=["peanut"])
+    try:
+        added = _add(client, context, context["dish_ids"][0], quantity=1)
+        assert added.status_code == 201
+        item_id = added.json()["items"][0]["item_id"]
+
+        # Declaring the allergen is respected by the very next operation.
+        patched = client.patch(
+            "/api/users/me/profile",
+            headers=context["headers"],
+            json={"allergens": ["peanut"]},
+        )
+        assert patched.status_code == 200
+
+        # Adding more of the same dish is rejected...
+        assert (
+            _add(client, context, context["dish_ids"][0], quantity=1).status_code
+            == 409
+        )
+        # ...and quantity updates cannot bypass validation either.
+        updated = client.patch(
+            f"/api/cart/items/{item_id}",
+            headers=context["headers"],
+            json={"quantity": 3},
+        )
+        assert updated.status_code == 409
+        assert "allergen" in updated.json()["detail"].lower()
+
+        # The existing line is untouched and removal remains available.
+        with database.session_factory() as session:
+            quantity = session.scalar(
+                select(CartItem.quantity).where(CartItem.id == UUID(item_id))
+            )
+        assert quantity == 1
+        removed = client.delete(
+            f"/api/cart/items/{item_id}", headers=context["headers"]
+        )
+        assert removed.status_code == 200
+        assert removed.json()["item_count"] == 0
     finally:
         _cleanup(database, context=context)

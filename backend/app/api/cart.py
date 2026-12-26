@@ -14,6 +14,7 @@ from app.schemas.cart import (
 )
 from app.security.dependencies import get_current_user
 from app.services.cart import (
+    CartGuardrailPolicyError,
     CartDishUnavailableError,
     CartItemNotFoundError,
     CartOwnerNotFoundError,
@@ -41,6 +42,11 @@ def _cart_http_error(error: CartServiceError) -> HTTPException:
     if isinstance(error, CartQuantityLimitError):
         return HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(error),
+        )
+    if isinstance(error, CartGuardrailPolicyError):
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
             detail=str(error),
         )
     if isinstance(

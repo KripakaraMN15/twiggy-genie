@@ -7,6 +7,12 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app.models import Cart, CartItem, Dish, Restaurant, User
 from app.schemas.cart import CartItemRead, CartResponse
 from app.schemas.catalog import RestaurantRead
+from app.services.guardrails import (
+    GuardrailViolation,
+    assert_dish_orderable,
+    load_user_profile,
+)
+from app.services.order_approvals import invalidate_for_user
 
 MAX_CART_ITEM_QUANTITY = 99
 
@@ -37,6 +43,22 @@ class CartItemNotFoundError(CartServiceError):
 
 class CartQuantityLimitError(CartServiceError):
     pass
+
+
+class CartGuardrailPolicyError(CartServiceError):
+    """A dish conflicts with the user's dietary/allergen profile, or the profile is missing."""
+
+    def __init__(self, message: str, *, code: str = "guardrail_violation") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _assert_dish_orderable(session: Session, user_id: UUID, dish: Dish) -> None:
+    """Fail closed when the dish violates the user's dietary or allergen profile."""
+    try:
+        assert_dish_orderable(dish, load_user_profile(session, user_id))
+    except GuardrailViolation as error:
+        raise CartGuardrailPolicyError(str(error), code=error.code) from error
 
 
 def _validate_quantity(quantity: int) -> None:
@@ -151,6 +173,7 @@ def add_dish_to_cart(
     )
     if dish is None or not dish.is_available:
         raise CartDishUnavailableError("Dish is unavailable.")
+    _assert_dish_orderable(session, user_id, dish)
     _require_available_restaurant(session, dish.restaurant_id)
 
     item_count = session.scalar(
@@ -190,6 +213,8 @@ def add_dish_to_cart(
         item.quantity += quantity
     cart.restaurant_id = dish.restaurant_id
     cart.revision += 1
+    # Any cart change invalidates active high-value approvals for this user.
+    invalidate_for_user(session, user_id=user_id)
     session.flush()
     return cart
 
@@ -234,6 +259,7 @@ def update_cart_item_quantity(
     )
     if dish is None or not dish.is_available:
         raise CartDishUnavailableError("Dish is unavailable.")
+    _assert_dish_orderable(session, user_id, dish)
     if cart.restaurant_id != dish.restaurant_id:
         raise CartRestaurantMismatchError(
             "A cart cannot contain dishes from multiple restaurants."
@@ -242,6 +268,8 @@ def update_cart_item_quantity(
 
     item.quantity = quantity
     cart.revision += 1
+    # Any cart change invalidates active high-value approvals for this user.
+    invalidate_for_user(session, user_id=user_id)
     session.flush()
     return cart
 
@@ -275,6 +303,8 @@ def remove_cart_item(
 
     session.delete(item)
     cart.revision += 1
+    # Any cart change invalidates active high-value approvals for this user.
+    invalidate_for_user(session, user_id=user_id)
     session.flush()
     remaining_items = session.scalar(
         select(func.count())

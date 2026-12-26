@@ -48,3 +48,28 @@ def _deduplicate_tags(values: list[str]) -> list[str]:
             seen.add(key)
             unique.append(value)
     return unique
+
+
+def _normalize_allergen_tags(values: list[str]) -> list[str]:
+    """Canonicalize recognized allergen values and drop duplicates.
+
+    Recognized aliases (e.g. ``"Peanuts"``) are persisted canonically
+    (``"peanut"``) so stored profile restrictions stay comparable to dish
+    metadata. Unrecognized values are preserved verbatim — they are never
+    silently dropped; the guardrails fail closed on them later. Unrelated
+    dietary-preference tags are not touched by this helper.
+    """
+    # Deferred import keeps the schema layer importable regardless of
+    # service-module import order.
+    from app.services.guardrails import is_known_allergen, normalize_allergen
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for value in values:
+        normalized = normalize_allergen(value)
+        canonical = normalized if is_known_allergen(normalized) else value.strip()
+        key = canonical.casefold()
+        if key not in seen:
+            seen.add(key)
+            unique.append(canonical)
+    return unique

@@ -10,6 +10,7 @@ from app.schemas.catalog import (
     RestaurantMenuResponse,
     RestaurantRead,
 )
+from app.services.guardrails import normalize_allergen
 
 
 class CatalogRestaurantNotFoundError(LookupError):
@@ -76,7 +77,14 @@ def get_restaurant_menu(
     if filters.jain_friendly is not None:
         conditions.append(Dish.jain_friendly.is_(filters.jain_friendly))
     if filters.exclude_allergens:
-        conditions.append(~Dish.allergens.overlap(filters.exclude_allergens))
+        # Advisory convenience filter only: the cart and order services
+        # independently enforce the user's stored allergen restrictions, so
+        # omitting or spoofing this model-supplied argument never weakens
+        # safety. Normalizing lets callers use aliases such as "Peanuts".
+        excluded = sorted(
+            {normalize_allergen(value) for value in filters.exclude_allergens}
+        )
+        conditions.append(~Dish.allergens.overlap(excluded))
     if filters.max_price is not None:
         conditions.append(Dish.price <= filters.max_price)
     if filters.min_rating is not None:

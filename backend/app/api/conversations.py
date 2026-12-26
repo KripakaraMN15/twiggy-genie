@@ -28,6 +28,7 @@ from app.models import (
 )
 from app.models.common import utc_now
 from app.schemas.conversations import (
+    ConversationApprovalRead,
     ConversationDetailResponse,
     ConversationEventRead,
     ConversationEventsResponse,
@@ -51,6 +52,11 @@ from app.services.conversations import (
     pop_committed_event_notifications,
 )
 from app.services.conversation_notifications import open_subscription, publish_notifications
+from app.services.order_approvals import (
+    ApprovalNotFoundError,
+    OrderApprovalError,
+    confirm_high_value,
+)
 from app.worker.service import UNKNOWN_CART_MESSAGE, UNKNOWN_ORDER_MESSAGE
 
 router = APIRouter(prefix="/api/genie/conversations", tags=["genie conversations"])
@@ -348,6 +354,53 @@ def read_turn(
     if turn is None:
         raise _not_found()
     return turn
+
+
+@router.post(
+    "/{conversation_id}/approvals/{approval_id}/confirm",
+    response_model=ConversationApprovalRead,
+)
+def confirm_order_approval(
+    conversation_id: UUID,
+    approval_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> ConversationApprovalRead:
+    """Confirm one high-value order approval owned by the authenticated user.
+
+    All authoritative values (user, conversation, approval, quote fingerprint,
+    totals, token state) are loaded server-side; the request body is ignored.
+    """
+    try:
+        approval = confirm_high_value(
+            db,
+            conversation_id=conversation_id,
+            user_id=current_user.id,
+            approval_id=approval_id,
+        )
+        db.commit()
+        publish_notifications(pop_committed_event_notifications(db))
+        return ConversationApprovalRead.model_validate(approval)
+    except ApprovalNotFoundError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order approval not found.",
+        ) from error
+    except OrderApprovalError as error:
+        if getattr(error, "persists_state", False):
+            # Persist the EXPIRED/INVALIDATED state transition, mirroring the
+            # stale-preview handling of the order checkout endpoint.
+            db.commit()
+        else:
+            db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        ) from error
+    except Exception:
+        db.rollback()
+        raise
 
 
 @router.delete("/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)

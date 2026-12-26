@@ -32,7 +32,13 @@ def _new_dish_id() -> str:
     return f"T{uuid4().hex[:4].upper()}"
 
 
-def _signup(client, *, label: str = "mcp-commerce") -> tuple[UUID, str]:
+def _signup(
+    client,
+    *,
+    label: str = "mcp-commerce",
+    diet_type: str = "veg",
+    allergens: list[str] | None = None,
+) -> tuple[UUID, str]:
     email = f"m1+{label}-{uuid4().hex}@example.com"
     signup = client.post(
         "/api/auth/signup",
@@ -41,9 +47,9 @@ def _signup(client, *, label: str = "mcp-commerce") -> tuple[UUID, str]:
             "password": _PASSWORD,
             "first_name": "MCP",
             "last_name": "Commerce",
-            "diet_type": "veg",
+            "diet_type": diet_type,
             "dietary_preferences": [],
-            "allergens": [],
+            "allergens": allergens or [],
         },
     )
     assert signup.status_code == 201
@@ -93,6 +99,8 @@ def _dish(
     allergens: list[str] | None = None,
     price: str = "12.35",
     available: bool = True,
+    veg_type: str = "veg",
+    jain_friendly: bool = True,
 ):
     from app.models import Dish
 
@@ -103,13 +111,13 @@ def _dish(
         description="Untrusted dish description",
         category="Main",
         price=Decimal(price),
-        veg_type="veg",
-        jain_friendly=True,
+        veg_type=veg_type,
+        jain_friendly=jain_friendly,
         spice_level=1,
         allergens=allergens or [],
         prep_minutes=10,
         rating=Decimal("4.50"),
-        is_vegetarian=True,
+        is_vegetarian=veg_type == "veg",
         is_available=available,
     )
 
@@ -257,6 +265,23 @@ def test_mcp_catalog_tools_apply_filters_and_allergen_exclusion(
             item["restaurant_id"] == matching
             for item in menu.structured_content["items"]
         )
+
+        # Alias/case variations are normalized by the same shared normalizer.
+        alias_menu = _call_tool(
+            token,
+            "get_menu",
+            {
+                "restaurant_id": matching,
+                "exclude_allergens": ["Peanuts", "tree nuts"],
+                "available": True,
+                "limit": 50,
+                "offset": 0,
+            },
+        )
+        assert not alias_menu.is_error
+        assert [
+            item["name"] for item in alias_menu.structured_content["items"]
+        ] == ["Plain Curry"]
 
         foreign_menu = _call_tool(
             token,
@@ -438,3 +463,176 @@ def test_mcp_transport_rejects_missing_and_invalid_authentication(
 
     result = _call_tool(valid_token, "view_cart", {})
     assert not result.is_error
+
+
+def test_mcp_add_to_cart_enforces_dietary_guardrail(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import Cart
+
+    client, database = evaluator_integration_client
+    veg_user_id, veg_token = _signup(client, label="diet-veg")
+    eggetarian_user_id, eggetarian_token = _signup(
+        client, label="diet-eggetarian", diet_type="eggetarian"
+    )
+    restaurant_ids = [_new_restaurant_id()]
+    chicken_dish = _dish(
+        restaurant_ids[0],
+        name="Chicken Curry",
+        veg_type="nonveg",
+        jain_friendly=False,
+    )
+    egg_dish = _dish(
+        restaurant_ids[0],
+        name="Egg Fried Rice",
+        veg_type="egg",
+        jain_friendly=False,
+    )
+    try:
+        with database.session_factory.begin() as session:
+            session.add_all(
+                [
+                    _restaurant(restaurant_ids[0], name="Diet Guard Restaurant"),
+                    chicken_dish,
+                    egg_dish,
+                ]
+            )
+
+        # The vegetarian user cannot add a non-vegetarian dish through MCP.
+        rejected = _call_tool(
+            veg_token,
+            "add_to_cart",
+            {"dish_id": chicken_dish.id, "quantity": 1},
+        )
+        assert rejected.is_error
+        assert "dietary" in rejected.content[0].text.lower()
+        assert (
+            _call_tool(veg_token, "view_cart", {}).structured_content["item_count"]
+            == 0
+        )
+        with database.session_factory() as session:
+            assert (
+                session.scalar(select(Cart).where(Cart.user_id == veg_user_id))
+                is None
+            )
+
+        # An eggetarian user may add an egg dish through the same boundary.
+        allowed = _call_tool(
+            eggetarian_token,
+            "add_to_cart",
+            {"dish_id": egg_dish.id, "quantity": 1},
+        )
+        assert not allowed.is_error
+        assert allowed.structured_content["item_count"] == 1
+    finally:
+        _cleanup_cart(database, veg_user_id)
+        _cleanup_cart(database, eggetarian_user_id)
+        _cleanup_catalog(database, restaurant_ids)
+
+
+def test_mcp_add_to_cart_enforces_allergen_guardrail(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import Cart
+
+    client, database = evaluator_integration_client
+    allergic_user_id, allergic_token = _signup(
+        client, label="allergen-peanut", allergens=["peanut"]
+    )
+    relaxed_user_id, relaxed_token = _signup(client, label="allergen-none")
+    restaurant_ids = [_new_restaurant_id()]
+    peanut_dish = _dish(
+        restaurant_ids[0],
+        name="Peanut Noodle Bowl",
+        allergens=["peanut"],
+    )
+    try:
+        with database.session_factory.begin() as session:
+            session.add_all(
+                [
+                    _restaurant(restaurant_ids[0], name="Allergen Guard Restaurant"),
+                    peanut_dish,
+                ]
+            )
+
+        # The peanut-allergic user cannot add the dish through MCP.
+        rejected = _call_tool(
+            allergic_token,
+            "add_to_cart",
+            {"dish_id": peanut_dish.id, "quantity": 1},
+        )
+        assert rejected.is_error
+        assert "allergen" in rejected.content[0].text.lower()
+        assert (
+            _call_tool(
+                allergic_token, "view_cart", {}
+            ).structured_content["item_count"]
+            == 0
+        )
+        with database.session_factory() as session:
+            assert (
+                session.scalar(
+                    select(Cart).where(Cart.user_id == allergic_user_id)
+                )
+                is None
+            )
+
+        # A user without declared allergens keeps existing behaviour.
+        allowed = _call_tool(
+            relaxed_token,
+            "add_to_cart",
+            {"dish_id": peanut_dish.id, "quantity": 1},
+        )
+        assert not allowed.is_error
+        assert allowed.structured_content["item_count"] == 1
+    finally:
+        _cleanup_cart(database, allergic_user_id)
+        _cleanup_cart(database, relaxed_user_id)
+        _cleanup_catalog(database, restaurant_ids)
+
+
+def test_mcp_add_to_cart_rejects_unverifiable_allergen_metadata(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import Cart
+
+    client, database = evaluator_integration_client
+    allergic_user_id, allergic_token = _signup(
+        client, label="allergen-unknown", allergens=["dairy"]
+    )
+    restaurant_ids = [_new_restaurant_id()]
+    # Empty allergen metadata is unknown information, never proof of safety.
+    unverified_dish = _dish(
+        restaurant_ids[0],
+        name="Unverified Soup",
+        allergens=[],
+    )
+    try:
+        with database.session_factory.begin() as session:
+            session.add_all(
+                [
+                    _restaurant(restaurant_ids[0], name="Unknown Metadata Diner"),
+                    unverified_dish,
+                ]
+            )
+
+        rejected = _call_tool(
+            allergic_token,
+            "add_to_cart",
+            {"dish_id": unverified_dish.id, "quantity": 1},
+        )
+        assert rejected.is_error
+        assert "verify" in rejected.content[0].text.lower()
+        with database.session_factory() as session:
+            assert (
+                session.scalar(
+                    select(Cart).where(Cart.user_id == allergic_user_id)
+                )
+                is None
+            )
+    finally:
+        _cleanup_cart(database, allergic_user_id)
+        _cleanup_catalog(database, restaurant_ids)

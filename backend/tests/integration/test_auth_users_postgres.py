@@ -80,7 +80,10 @@ def _create_catalog(session, *, restaurant_ids, dish_ids_by_restaurant):
                     veg_type="veg",
                     jain_friendly=True,
                     spice_level=1,
-                    allergens=[],
+                    # Explicit allergen metadata: these tests sign up a profile
+                    # that declares dairy, and M5.2 treats empty allergen
+                    # metadata as unverifiable rather than allergen-free.
+                    allergens=["gluten"],
                     prep_minutes=10,
                     rating=Decimal("4.00"),
                     is_vegetarian=True,

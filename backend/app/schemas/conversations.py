@@ -140,6 +140,17 @@ class ConfirmationRequiredPayload(BaseModel):
     requires_high_value_confirmation: bool
 
 
+class ApprovalConfirmedPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["approval_confirmed"] = "approval_confirmed"
+    approval_id: UUID
+    status: ConversationApprovalStatus
+    total_amount: Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=2)]
+    confirmed_at: datetime
+    expires_at: datetime
+
+
 class ErrorPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -164,6 +175,7 @@ ConversationEventPayload = Annotated[
         ToolResultPayload,
         CartUpdatedPayload,
         ConfirmationRequiredPayload,
+        ApprovalConfirmedPayload,
         ErrorPayload,
         CompletedPayload,
     ],

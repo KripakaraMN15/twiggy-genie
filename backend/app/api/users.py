@@ -16,6 +16,7 @@ from app.schemas.users import (
     ProfilePatchRequest,
 )
 from app.security.dependencies import get_current_user
+from app.services.order_approvals import invalidate_for_user
 
 router = APIRouter(prefix="/api/users", tags=["users"])
 

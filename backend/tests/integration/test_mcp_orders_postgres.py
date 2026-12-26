@@ -60,7 +60,12 @@ def _call_tool(token: str, name: str, arguments: dict):
     return asyncio.run(call())
 
 
-def _signup(client, *, label: str) -> tuple[UUID, str]:
+def _signup(
+    client,
+    *,
+    label: str,
+    allergens: list[str] | None = None,
+) -> tuple[UUID, str]:
     email = f"m1+{label}-{uuid4().hex}@example.com"
     signup = client.post(
         "/api/auth/signup",
@@ -71,7 +76,7 @@ def _signup(client, *, label: str) -> tuple[UUID, str]:
             "last_name": "Order",
             "diet_type": "veg",
             "dietary_preferences": [],
-            "allergens": [],
+            "allergens": allergens or [],
         },
     )
     assert signup.status_code == 201
@@ -118,6 +123,7 @@ def _create_context(
     label: str,
     coordinates: bool = True,
     add_to_cart: bool = True,
+    dish_allergens: list[str] | None = None,
 ) -> dict:
     from app.models import Dish, Restaurant
 
@@ -154,7 +160,7 @@ def _create_context(
                 veg_type="veg",
                 jain_friendly=True,
                 spice_level=1,
-                allergens=[],
+                allergens=list(dish_allergens or []),
                 prep_minutes=18,
                 rating=Decimal("4.80"),
                 is_vegetarian=True,
@@ -728,4 +734,112 @@ def test_mcp_failed_checkout_rolls_back_and_confirmation_is_retryable(
     finally:
         if event.contains(session_class, "before_flush", fail_order_flush):
             event.remove(session_class, "before_flush", fail_order_flush)
+        _cleanup(database, contexts=[context])
+
+
+def test_mcp_preview_and_place_reject_cart_incompatible_with_user_diet(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import Cart, CartItem, Dish, Order
+
+    client, database = evaluator_integration_client
+    context = _create_context(client, database, label="mcp-diet")
+    try:
+        preview = _preview(context)
+        assert not preview.is_error, preview.content
+        token = preview.structured_content["confirmation_token"]
+
+        # The dish stops being Jain-friendly and the user switches to a Jain diet.
+        with database.session_factory.begin() as session:
+            session.get(Dish, context["dish_id"]).jain_friendly = False
+        patched = client.patch(
+            "/api/users/me/profile",
+            headers={"Authorization": f"Bearer {context['token']}"},
+            json={"diet_type": "jain"},
+        )
+        assert patched.status_code == 200
+
+        rejected_preview = _preview(context)
+        assert rejected_preview.is_error
+        assert "dietary" in rejected_preview.content[0].text.lower()
+
+        placed = _place(context, token)
+        assert placed.is_error
+        assert "stale" in placed.content[0].text.lower()
+
+        with database.session_factory() as session:
+            assert (
+                session.scalar(
+                    select(Order.id).where(Order.user_id == context["user_id"])
+                )
+                is None
+            )
+            cart = session.scalar(
+                select(Cart).where(Cart.user_id == context["user_id"])
+            )
+            assert cart is not None
+            assert (
+                session.scalar(
+                    select(CartItem.id).where(CartItem.cart_id == cart.id)
+                )
+                is not None
+            )
+    finally:
+        _cleanup(database, contexts=[context])
+
+
+def test_mcp_preview_and_place_reject_cart_incompatible_with_user_allergens(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import Cart, CartItem, Order
+
+    client, database = evaluator_integration_client
+    # The dish contains peanut, but the user has not declared any allergen yet.
+    context = _create_context(
+        client,
+        database,
+        label="mcp-allergen",
+        dish_allergens=["peanut"],
+    )
+    try:
+        preview = _preview(context)
+        assert not preview.is_error, preview.content
+        token = preview.structured_content["confirmation_token"]
+
+        # Declaring the peanut allergen is respected immediately.
+        patched = client.patch(
+            "/api/users/me/profile",
+            headers={"Authorization": f"Bearer {context['token']}"},
+            json={"allergens": ["peanut"]},
+        )
+        assert patched.status_code == 200
+
+        rejected_preview = _preview(context)
+        assert rejected_preview.is_error
+        assert "allergen" in rejected_preview.content[0].text.lower()
+
+        placed = _place(context, token)
+        assert placed.is_error
+        assert "stale" in placed.content[0].text.lower()
+
+        with database.session_factory() as session:
+            assert (
+                session.scalar(
+                    select(Order.id).where(Order.user_id == context["user_id"])
+                )
+                is None
+            )
+            cart = session.scalar(
+                select(Cart).where(Cart.user_id == context["user_id"])
+            )
+            assert cart is not None
+            assert (
+                session.scalar(
+                    select(CartItem.id).where(CartItem.cart_id == cart.id)
+                )
+                is not None
+            )
+    finally:
         _cleanup(database, contexts=[context])

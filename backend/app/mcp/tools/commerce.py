@@ -34,6 +34,7 @@ from app.schemas.mcp_tools import (
     ViewCartOutput,
 )
 from app.services.cart import (
+    CartGuardrailPolicyError,
     CartDishUnavailableError,
     CartItemNotFoundError,
     CartOwnerNotFoundError,
@@ -217,6 +218,8 @@ def _cart_error_message(error: CartServiceError) -> str:
     if isinstance(error, (CartItemNotFoundError, CartOwnerNotFoundError)):
         return "Cart item not found."
     if isinstance(error, CartQuantityLimitError):
+        return str(error)
+    if isinstance(error, CartGuardrailPolicyError):
         return str(error)
     if isinstance(
         error,

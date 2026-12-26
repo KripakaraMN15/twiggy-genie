@@ -13,6 +13,7 @@ from app.models import (
     ConversationEventType,
     ConversationMessage,
     ConversationMessageRole,
+    ConversationOrderApproval,
     ConversationStatus,
     ConversationToolCall,
     ConversationTurn,
@@ -24,12 +25,17 @@ from app.models.common import utc_now
 from app.schemas.conversations import (
     CartUpdatedPayload,
     CompletedPayload,
+    ConfirmationRequiredPayload,
     ErrorPayload,
     MessageDeltaPayload,
     ToolResultPayload,
     ToolStartedPayload,
 )
 from app.services.conversations import append_conversation_event
+from app.services.order_approvals import (
+    PendingApprovalRequest,
+    create_pending_for_preview,
+)
 from app.worker.config import WorkerConfig
 from app.worker.interfaces import (
     CartUpdateInfo,
@@ -424,9 +430,17 @@ def record_tool_result(
     result_payload: dict[str, Any] | None = None,
     error_code: str | None = None,
     cart_update: CartUpdateInfo | None = None,
+    pending_approval: PendingApprovalRequest | None = None,
     now: datetime | None = None,
-) -> None:
-    """Persist the outcome of an executed tool call and append TOOL_RESULT (+ optional CART_UPDATED)."""
+) -> ConversationOrderApproval | None:
+    """Persist a tool outcome, its event, and (optionally) a pending approval.
+
+    When ``pending_approval`` is supplied for a successful high-value preview,
+    the PENDING ``ConversationOrderApproval`` and the CONFIRMATION_REQUIRED
+    event are persisted atomically with the tool result, under the same lease
+    fence. Idempotency inside ``create_pending_for_preview`` prevents a retried
+    or recovered worker from duplicating either row.
+    """
     current_time = now or utc_now()
     conversation, turn = _lock_conversation_and_fenced_turn(
         session,
@@ -454,7 +468,7 @@ def record_tool_result(
         tool_call.error_code = sanitize_error_code(error_code, "tool_failed")
     session.flush()
 
-    append_conversation_event(
+    result_event = append_conversation_event(
         session,
         conversation=conversation,
         event_type=ConversationEventType.TOOL_RESULT,
@@ -482,6 +496,40 @@ def record_tool_result(
             message_id=turn.user_message_id,
             allow_archived=True,
         )
+
+    approval: ConversationOrderApproval | None = None
+    if (
+        pending_approval is not None
+        and status is ToolCallStatus.SUCCEEDED
+        and conversation.status is ConversationStatus.ACTIVE
+        and turn.cancel_requested_at is None
+    ):
+        outcome = create_pending_for_preview(
+            session,
+            conversation=conversation,
+            turn=turn,
+            preview_event=result_event,
+            confirmation_token_hash=pending_approval.confirmation_token_hash,
+            total_amount=pending_approval.total_amount,
+            now=current_time,
+        )
+        approval = outcome.approval
+        if outcome.created:
+            append_conversation_event(
+                session,
+                conversation=conversation,
+                event_type=ConversationEventType.CONFIRMATION_REQUIRED,
+                payload=ConfirmationRequiredPayload(
+                    approval_id=approval.id,
+                    total_amount=approval.total_amount,
+                    expires_at=approval.expires_at,
+                    requires_high_value_confirmation=True,
+                ),
+                turn_id=turn.id,
+                message_id=turn.user_message_id,
+                allow_archived=True,
+            )
+    return approval
 
 
 def append_message_delta(

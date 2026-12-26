@@ -22,8 +22,21 @@ from app.models import (
     OrderStatus,
     Restaurant,
     User,
+    UserProfile,
 )
 from app.models.common import utc_now
+from app.services.guardrails import (
+    GuardrailViolation,
+    assert_dish_orderable,
+    load_user_profile,
+    normalize_allergen,
+    requires_high_value_confirmation,
+)
+from app.services.order_approvals import (
+    consume as consume_order_approval,
+    find_approved_for_quote,
+    invalidate_for_confirmation_token_hash,
+)
 
 ORDER_PREVIEW_TTL = timedelta(minutes=5)
 DEFAULT_DELIVERY_AVERAGE_SPEED_KMPH = Decimal("25")
@@ -72,6 +85,28 @@ class InvalidOrderConfirmationError(OrderServiceError):
 
 class StaleOrderPreviewError(OrderServiceError):
     pass
+
+
+class OrderGuardrailPolicyError(OrderServiceError):
+    """A cart dish violates the user's dietary/allergen profile, or the profile is missing."""
+
+    def __init__(self, message: str, *, code: str = "guardrail_violation") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class HighValueConfirmationRequiredError(OrderServiceError):
+    """A high-value order cannot be placed without explicit user confirmation."""
+
+    code = "high_value_confirmation_required"
+
+
+def _assert_dish_orderable(dish: Dish, profile: UserProfile | None) -> None:
+    """Fail closed when the dish violates the user's dietary or allergen profile."""
+    try:
+        assert_dish_orderable(dish, profile)
+    except GuardrailViolation as error:
+        raise OrderGuardrailPolicyError(str(error), code=error.code) from error
 
 
 class OrderNotFoundError(OrderServiceError):
@@ -220,7 +255,19 @@ def _fingerprint(
     lines: tuple[QuotedLine, ...],
     notes: str | None,
     eta: EtaBreakdown,
+    profile: UserProfile | None = None,
 ) -> str:
+    # The user's safety-relevant profile state is part of what the preview
+    # confirmed, so changing the diet type or declared allergens invalidates
+    # previously issued confirmations.
+    profile_diet_type = None
+    profile_allergens: list[str] | None = None
+    if profile is not None:
+        diet_type = profile.diet_type
+        profile_diet_type = getattr(diet_type, "value", diet_type)
+        profile_allergens = sorted(
+            {normalize_allergen(value) for value in (profile.allergens or [])}
+        )
     contents = {
         "cart_id": str(cart.id),
         "cart_revision": cart.revision,
@@ -229,6 +276,10 @@ def _fingerprint(
         "restaurant_longitude": format(restaurant.lng, "f"),
         "address": _delivery_address_payload(address),
         "notes": notes,
+        "profile_safety": {
+            "diet_type": profile_diet_type,
+            "allergens": profile_allergens,
+        },
         "eta": {
             "preparation_minutes": eta.preparation_minutes,
             "travel_minutes": eta.travel_minutes,
@@ -307,6 +358,7 @@ def _load_quote(
     if len(dishes_by_id) != len(cart_items):
         raise OrderDishUnavailableError("A cart dish no longer exists.")
 
+    profile = load_user_profile(session, user_id)
     lines: list[QuotedLine] = []
     for item in cart_items:
         dish = dishes_by_id[item.dish_id]
@@ -318,6 +370,7 @@ def _load_quote(
             raise OrderDishUnavailableError(
                 "A cart dish is unavailable or no longer belongs to its restaurant."
             )
+        _assert_dish_orderable(dish, profile)
         lines.append(
             QuotedLine(
                 cart_item=item,
@@ -374,6 +427,7 @@ def _load_quote(
             lines=immutable_lines,
             notes=notes,
             eta=eta,
+            profile=profile,
         ),
     )
 
@@ -421,6 +475,13 @@ def _invalidate_stale_preview(
     reason: str,
 ) -> None:
     confirmation.used_at = now
+    # Stale previews can no longer authorize their high-value approvals either.
+    invalidate_for_confirmation_token_hash(
+        session,
+        user_id=confirmation.user_id,
+        confirmation_token_hash=confirmation.token_hash,
+        now=now,
+    )
     session.flush()
     raise StaleOrderPreviewError(reason)
 
@@ -483,6 +544,7 @@ def place_order(
         MixedRestaurantCartError,
         OrderRestaurantUnavailableError,
         OrderDishUnavailableError,
+        OrderGuardrailPolicyError,
         MissingDeliveryCoordinatesError,
         OrderAddressNotFoundError,
         InvalidDeliveryAddressError,
@@ -506,6 +568,21 @@ def place_order(
             now=now,
             reason="Order preview is stale; create a new preview.",
         )
+
+    approval = None
+    if requires_high_value_confirmation(quote.subtotal):
+        approval = find_approved_for_quote(
+            session,
+            user_id=user_id,
+            confirmation_token_hash=token_hash,
+            quote=quote,
+            now=now,
+        )
+        if approval is None:
+            raise HighValueConfirmationRequiredError(
+                "This order total requires explicit confirmation in the app "
+                "before it can be placed."
+            )
 
     order = Order(
         id=uuid4(),
@@ -559,6 +636,10 @@ def place_order(
 
     confirmation.order_id = order.id
     confirmation.used_at = now
+    if approval is not None:
+        # High-value approval consumption is atomic with placement and with
+        # consumption of the underlying M3 confirmation token.
+        consume_order_approval(session, approval=approval, now=now)
     for cart_item in quote.cart_items:
         session.delete(cart_item)
     session.flush()

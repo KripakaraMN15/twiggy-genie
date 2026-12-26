@@ -66,6 +66,7 @@ class OrderPreviewResponse(BaseModel):
     items: list[OrderPreviewItemRead]
     subtotal: Decimal
     total: Decimal
+    requires_high_value_confirmation: bool
     preparation_minutes: int
     travel_minutes: int
     eta_minutes: int

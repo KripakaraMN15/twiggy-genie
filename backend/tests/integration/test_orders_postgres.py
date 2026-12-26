@@ -32,7 +32,11 @@ def _new_dish_id() -> str:
     return f"T{uuid4().hex[:4].upper()}"
 
 
-def _signup_and_login(client) -> tuple[UUID, dict[str, str]]:
+def _signup_and_login(
+    client,
+    *,
+    allergens: list[str] | None = None,
+) -> tuple[UUID, dict[str, str]]:
     email = f"m1+orders-{uuid4().hex}@example.com"
     signup = client.post(
         "/api/auth/signup",
@@ -43,7 +47,7 @@ def _signup_and_login(client) -> tuple[UUID, dict[str, str]]:
             "last_name": "Tester",
             "diet_type": "veg",
             "dietary_preferences": [],
-            "allergens": [],
+            "allergens": allergens or [],
         },
     )
     assert signup.status_code == 201
@@ -78,11 +82,13 @@ def _create_context(
     dish_count: int = 1,
     cart_dish_count: int = 1,
     coordinates: bool = True,
+    allergens: list[str] | None = None,
+    dish_allergens: list[str] | None = None,
 ) -> dict:
     from app.models import Dish, Restaurant
     from app.services.cart import add_dish_to_cart
 
-    user_id, headers = _signup_and_login(client)
+    user_id, headers = _signup_and_login(client, allergens=allergens)
     address_id = _create_address(client, headers, coordinates=coordinates)
     restaurant_id = _new_restaurant_id()
     dish_ids = [_new_dish_id() for _ in range(dish_count)]
@@ -116,7 +122,7 @@ def _create_context(
                     veg_type="veg",
                     jain_friendly=True,
                     spice_level=1,
-                    allergens=[],
+                    allergens=list(dish_allergens or []),
                     prep_minutes=10 + index * 15,
                     rating=Decimal("4.50"),
                     is_vegetarian=True,
@@ -735,6 +741,7 @@ def test_order_lifecycle_transitions_timestamps_and_cancellation_policy(
                         order_id=first_order_id,
                         next_status=OrderStatus.PREPARING,
                     )
+
         with database.session_factory.begin() as session:
             cancelled = cancel_order(
                 session,
@@ -808,6 +815,199 @@ def test_order_lifecycle_transitions_timestamps_and_cancellation_policy(
                 second.delivered_at,
             ):
                 assert timestamp.tzinfo is not None
+    finally:
+        _cleanup(
+            database,
+            user_ids=[context["user_id"]],
+            restaurant_ids=[context["restaurant_id"]],
+            dish_ids=context["dish_ids"],
+        )
+
+
+def test_preview_and_checkout_reject_cart_incompatible_with_user_diet(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import Cart, CartItem, Dish, Order, OrderConfirmation
+
+    client, database = evaluator_integration_client
+    context = _create_context(client, database)
+    try:
+        # While the vegetarian cart is valid, a preview confirmation is issued.
+        preview = _preview(client, context)
+        assert preview.status_code == 200
+        token = preview.json()["confirmation_token"]
+
+        # The dish stops being Jain-friendly and the user switches to a Jain diet.
+        with database.session_factory.begin() as session:
+            session.get(Dish, context["dish_ids"][0]).jain_friendly = False
+        patched = client.patch(
+            "/api/users/me/profile",
+            headers=context["headers"],
+            json={"diet_type": "jain"},
+        )
+        assert patched.status_code == 200
+
+        rejected_preview = _preview(client, context)
+        assert rejected_preview.status_code == 409
+        assert "dietary" in rejected_preview.json()["detail"].lower()
+
+        # The stale confirmation cannot place an order anymore.
+        checkout = _checkout(client, context, token)
+        assert checkout.status_code == 409
+        assert "stale" in checkout.json()["detail"].lower()
+
+        with database.session_factory() as session:
+            assert (
+                session.scalar(
+                    select(Order.id).where(Order.user_id == context["user_id"])
+                )
+                is None
+            )
+            confirmation = session.scalar(
+                select(OrderConfirmation).where(
+                    OrderConfirmation.user_id == context["user_id"]
+                )
+            )
+            assert confirmation is not None
+            assert confirmation.used_at is not None
+            cart = session.scalar(
+                select(Cart).where(Cart.user_id == context["user_id"])
+            )
+            assert cart is not None
+            assert (
+                session.scalar(
+                    select(CartItem.id).where(CartItem.cart_id == cart.id)
+                )
+                is not None
+            )
+    finally:
+        _cleanup(
+            database,
+            user_ids=[context["user_id"]],
+            restaurant_ids=[context["restaurant_id"]],
+            dish_ids=context["dish_ids"],
+        )
+
+
+def test_preview_and_checkout_reject_cart_incompatible_with_user_allergens(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import Cart, CartItem, Order, OrderConfirmation
+
+    client, database = evaluator_integration_client
+    # The dish contains peanut, but the user has not declared any allergen yet.
+    context = _create_context(client, database, dish_allergens=["peanut"])
+    try:
+        # While the cart is allergen-compatible, a preview confirmation exists.
+        preview = _preview(client, context)
+        assert preview.status_code == 200
+        token = preview.json()["confirmation_token"]
+
+        # Declaring the peanut allergen is respected immediately.
+        patched = client.patch(
+            "/api/users/me/profile",
+            headers=context["headers"],
+            json={"allergens": ["peanut"]},
+        )
+        assert patched.status_code == 200
+
+        rejected_preview = _preview(client, context)
+        assert rejected_preview.status_code == 409
+        assert "allergen" in rejected_preview.json()["detail"].lower()
+
+        # The stale confirmation cannot place an order anymore.
+        checkout = _checkout(client, context, token)
+        assert checkout.status_code == 409
+        assert "stale" in checkout.json()["detail"].lower()
+
+        with database.session_factory() as session:
+            assert (
+                session.scalar(
+                    select(Order.id).where(Order.user_id == context["user_id"])
+                )
+                is None
+            )
+            confirmation = session.scalar(
+                select(OrderConfirmation).where(
+                    OrderConfirmation.user_id == context["user_id"]
+                )
+            )
+            assert confirmation is not None
+            assert confirmation.used_at is not None
+            cart = session.scalar(
+                select(Cart).where(Cart.user_id == context["user_id"])
+            )
+            assert cart is not None
+            assert (
+                session.scalar(
+                    select(CartItem.id).where(CartItem.cart_id == cart.id)
+                )
+                is not None
+            )
+    finally:
+        _cleanup(
+            database,
+            user_ids=[context["user_id"]],
+            restaurant_ids=[context["restaurant_id"]],
+            dish_ids=context["dish_ids"],
+        )
+
+
+def test_allergen_profile_change_invalidates_preview_fingerprint(
+    evaluator_integration_client,
+    postgres_test_database,
+):
+    from app.models import Order, OrderConfirmation
+
+    client, database = evaluator_integration_client
+    # The dish contains peanut, but the user has not declared any allergen yet.
+    context = _create_context(client, database, dish_allergens=["peanut"])
+    try:
+        first_preview = _preview(client, context)
+        assert first_preview.status_code == 200
+        stale_token = first_preview.json()["confirmation_token"]
+
+        # Declaring an unrelated allergen does not make the cart unsafe, but
+        # it changes the user's safety state and must invalidate previews.
+        patched = client.patch(
+            "/api/users/me/profile",
+            headers=context["headers"],
+            json={"allergens": ["dairy"]},
+        )
+        assert patched.status_code == 200
+
+        # A fresh preview reflects the new profile and is still orderable.
+        second_preview = _preview(client, context)
+        assert second_preview.status_code == 200
+        fresh_token = second_preview.json()["confirmation_token"]
+        assert fresh_token != stale_token
+
+        # The old confirmation is stale through the fingerprint change alone.
+        stale_checkout = _checkout(client, context, stale_token)
+        assert stale_checkout.status_code == 409
+        assert "stale" in stale_checkout.json()["detail"].lower()
+
+        # The fresh confirmation places the order.
+        fresh_checkout = _checkout(client, context, fresh_token)
+        assert fresh_checkout.status_code == 201
+
+        with database.session_factory() as session:
+            orders = session.scalars(
+                select(Order.id).where(Order.user_id == context["user_id"])
+            ).all()
+            assert len(orders) == 1
+            confirmations = session.scalars(
+                select(OrderConfirmation).where(
+                    OrderConfirmation.user_id == context["user_id"]
+                )
+            ).all()
+            assert len(confirmations) == 2
+            assert all(
+                confirmation.used_at is not None
+                for confirmation in confirmations
+            )
     finally:
         _cleanup(
             database,
