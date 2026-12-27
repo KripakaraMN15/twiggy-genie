@@ -48,6 +48,7 @@ from app.worker.service import (
     recover_stale_turns,
     renew_turn_lease,
 )
+from app.worker.untrusted_data import safe_model_tool_result
 
 _MAX_COMPLETION_COMMIT_ATTEMPTS = 2
 
@@ -84,14 +85,22 @@ def _history_record(
     call_id: str,
     tool_plan: ToolCallPlan,
     result_payload: dict[str, Any],
+    model_facing_payload: dict[str, Any] | None = None,
     is_error: bool = False,
     error_code: str | None = None,
 ) -> ToolExecutionRecord:
+    model_payload = safe_model_tool_result(
+        tool_plan.tool_name,
+        result_payload if is_error else (
+            model_facing_payload if model_facing_payload is not None else result_payload
+        ),
+        trusted_worker_error=is_error,
+    )
     return ToolExecutionRecord(
         call_id=call_id,
         tool_name=tool_plan.tool_name,
         arguments=dict(tool_plan.arguments),
-        result_payload=result_payload,
+        result_payload=model_payload,
         is_error=is_error,
         error_code=error_code,
     )
@@ -587,6 +596,7 @@ class TurnExecutionService:
             call_id=call_id,
             tool_plan=tool_plan,
             result_payload=result.result_payload,
+            model_facing_payload=result.model_facing_payload,
         )
         if pending_approval is not None:
             # The tool result, PENDING approval and CONFIRMATION_REQUIRED event

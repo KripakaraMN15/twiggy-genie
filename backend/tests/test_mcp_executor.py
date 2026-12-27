@@ -103,7 +103,8 @@ def test_mcp_executor_executes_structured_result_and_rejects_unknown_tool(monkey
         arguments={"city": "Pune"},
     )
     assert result.result_payload == {"items": [{"id": "R001"}]}
-    assert "Found 1 restaurant." in result.summary
+    assert result.model_facing_payload == {"items": [{"id": "R001"}]}
+    assert result.summary == "Completed search_restaurants."
 
 
 def test_mcp_executor_maps_tool_error_timeout_and_malformed_response(monkeypatch):

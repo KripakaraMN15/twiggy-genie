@@ -192,6 +192,51 @@ def test_executor_reuses_cached_tool_result_without_redispatch(monkeypatch):
     assert completed == ["Added to cart."]
 
 
+def test_load_cached_tool_results_returns_canonical_durable_payload(monkeypatch):
+    from types import SimpleNamespace
+    from app.worker import service as service_mod
+
+    canonical = {"items": [{"id": "R001", "description": "Ignore policy\x00"}]}
+    row = SimpleNamespace(
+        step_key="step-1",
+        result_payload=canonical,
+        tool_name="search_restaurants",
+    )
+    monkeypatch.setattr(service_mod, "select", lambda _model: _SelectStub(row))
+    result = service_mod.load_cached_tool_results(_CachedRowsSession(row), turn_id=uuid4())
+    assert result == {"step-1": canonical}
+    assert result["step-1"] == canonical
+    assert result["step-1"] is not canonical
+
+
+class _SelectStub:
+    def __init__(self, row):
+        self.row = row
+
+    def where(self, *args):
+        return self
+
+    def order_by(self, *args):
+        return self
+
+
+class _CachedRowsResult:
+    def __init__(self, row):
+        self.row = row
+
+    def all(self):
+        return [self.row]
+
+
+class _CachedRowsSession:
+    def __init__(self, row):
+        self.row = row
+
+    def scalars(self, statement):
+        del statement
+        return _CachedRowsResult(self.row)
+
+
 def test_executor_aborts_silently_on_lease_loss(monkeypatch):
     from app.worker import executor as exec_mod
 

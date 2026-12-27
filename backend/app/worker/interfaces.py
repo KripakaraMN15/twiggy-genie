@@ -145,6 +145,7 @@ class ToolExecutionResult:
     summary: str
     result_payload: dict[str, Any]
     cart_update: CartUpdateInfo | None = None
+    model_facing_payload: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

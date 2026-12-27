@@ -13,6 +13,11 @@ from mcp.client.session import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 from app.models.enums import ToolSideEffectClass
+from app.worker.untrusted_data import (
+    MAX_RAW_MODEL_TOOL_RESULT_BYTES,
+    _check_raw_payload_size,
+    safe_model_tool_result,
+)
 from app.worker.config import MCPClientConfig
 from app.worker.interfaces import (
     AmbiguousToolOutcomeError,
@@ -88,20 +93,35 @@ def _parse_call_tool_result(
         )
 
     text_parts: list[str] = []
+    text_bytes = 0
     for item in raw_result.content or ():
         text = getattr(item, "text", None)
         if isinstance(text, str) and text.strip():
+            encoded_size = len(text.encode("utf-8", errors="replace"))
+            if text_bytes + encoded_size > MAX_RAW_MODEL_TOOL_RESULT_BYTES:
+                raise AmbiguousToolOutcomeError(
+                    "malformed_mcp_response",
+                    "MCP server returned an oversized response.",
+                )
             text_parts.append(text.strip())
+            text_bytes += encoded_size
     joined_text = " ".join(text_parts)
 
     if raw_result.is_error:
         raise ToolExecutionError(
             "mcp_tool_error",
-            sanitize_error_detail(joined_text, f"Tool {tool_name} reported an error."),
+            "The requested tool could not complete safely.",
         )
 
     structured = raw_result.structured_content
     if isinstance(structured, Mapping):
+        try:
+            _check_raw_payload_size(structured, allow_top_catalog_page=tool_name in {"search_restaurants", "get_menu"})
+        except ValueError:
+            raise AmbiguousToolOutcomeError(
+                "malformed_mcp_response",
+                "MCP server returned an oversized or malformed structured response.",
+            ) from None
         result_payload = dict(structured)
     elif joined_text:
         try:
@@ -115,11 +135,22 @@ def _parse_call_tool_result(
             f"Tool {tool_name} returned an empty response.",
         )
 
-    summary = sanitize_error_detail(
-        joined_text or json.dumps(result_payload, ensure_ascii=True),
-        f"Completed {tool_name}.",
+    model_payload = None
+    if tool_name in {
+        "search_restaurants", "get_menu", "add_to_cart", "view_cart",
+        "preview_order", "place_order", "track_order", "cancel_order",
+    }:
+        model_payload = safe_model_tool_result(tool_name, result_payload)
+    # MCP text content is externally supplied even when structured content is
+    # present. Never persist it into TOOL_RESULT events or downstream SSE.
+    summary = f"Completed {tool_name}." if model_payload is not None else (
+        f"Completed {tool_name}; result could not be safely represented."
     )
-    return ToolExecutionResult(summary=summary, result_payload=result_payload)
+    return ToolExecutionResult(
+        summary=summary,
+        result_payload=result_payload,
+        model_facing_payload=model_payload,
+    )
 
 
 class RemoteMCPToolExecutor:
